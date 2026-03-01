@@ -1,6 +1,6 @@
 "use client"
 
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { Navigation } from "@/components/navigation"
 import { Footer } from "@/components/footer"
 import { Button } from "@/components/ui/button"
@@ -17,11 +17,30 @@ import {
 import { toast } from "sonner"
 import { Sparkles, Gift, CheckCircle2, ShieldCheck, Zap } from "lucide-react"
 import { useRouter } from "next/navigation"
-import { useCart } from "@/lib/cart"
+import { createPaymentRequest, fetchPaymentProviderMetadata } from "@/lib/payment-client"
+import {
+    DEFAULT_BUCKSBUS_ASSET_ID,
+    DEFAULT_BUCKSBUS_FIAT_PROVIDERS,
+    DEFAULT_BUCKSBUS_MODE,
+    DEFAULT_BUCKSBUS_MODES,
+    type BucksBusAssetOption,
+    type BucksBusFiatProviderOption,
+    type BucksBusMode,
+    type PaymentProvider,
+    getDefaultFiatProviderByCountry,
+    getStablecoinAssets,
+    orderFiatProvidersByCountry,
+} from "@/lib/payment-gateway"
 
 export default function SurprisePackagePage() {
     const router = useRouter()
-    const { addItem } = useCart()
+    const [availableProviders, setAvailableProviders] = useState<PaymentProvider[]>(["pay_agency"])
+    const [bucksBusModes, setBucksBusModes] = useState<BucksBusMode[]>(DEFAULT_BUCKSBUS_MODES)
+    const [bucksBusAssets, setBucksBusAssets] = useState<BucksBusAssetOption[]>(getStablecoinAssets([
+        { id: "USDT.ERC20", symbol: "USDT", network: "Ethereum", label: "Tether (USDT.ERC20)" },
+        { id: "USDC.ERC20", symbol: "USDC", network: "Ethereum", label: "USD Coin (USDC.ERC20)" },
+    ]))
+    const [bucksBusFiatProviders, setBucksBusFiatProviders] = useState<BucksBusFiatProviderOption[]>(DEFAULT_BUCKSBUS_FIAT_PROVIDERS)
     const [formData, setFormData] = useState({
         age: "",
         gender: "male", // Default to male, not sent to backend
@@ -33,6 +52,11 @@ export default function SurprisePackagePage() {
         firstName: "",
         lastName: "",
         email: "",
+        provider: "pay_agency" as PaymentProvider,
+        bucksbus_mode: DEFAULT_BUCKSBUS_MODE as BucksBusMode,
+        bucksbus_payment_asset_id: DEFAULT_BUCKSBUS_ASSET_ID,
+        bucksbus_fiat_provider: "banxa",
+        bucksbus_fiat_asset_id: "USD",
         phone: "",
         address: "",
         city: "",
@@ -45,6 +69,41 @@ export default function SurprisePackagePage() {
         cardCvv: ""
     })
     const [loading, setLoading] = useState(false)
+
+    useEffect(() => {
+        let cancelled = false
+        ;(async () => {
+            const metadata = await fetchPaymentProviderMetadata(formData.country || "US")
+            if (cancelled) return
+            setAvailableProviders(metadata.available_providers || ["pay_agency"])
+            setBucksBusModes((metadata.bucksbus_modes?.length ? metadata.bucksbus_modes : DEFAULT_BUCKSBUS_MODES) as BucksBusMode[])
+            const stableAssets = getStablecoinAssets(metadata.bucksbus_assets || [])
+            setBucksBusAssets(stableAssets)
+            const fiatProviders = metadata.bucksbus_fiat_providers?.length
+                ? metadata.bucksbus_fiat_providers
+                : DEFAULT_BUCKSBUS_FIAT_PROVIDERS
+            setBucksBusFiatProviders(fiatProviders)
+            const orderedProviders = orderFiatProvidersByCountry(fiatProviders, formData.country || "US")
+            setFormData((prev) => ({
+                ...prev,
+                provider: (metadata.default_provider && metadata.available_providers?.includes(metadata.default_provider)
+                    ? metadata.default_provider
+                    : prev.provider) as PaymentProvider,
+                bucksbus_mode: (metadata.default_bucksbus_mode || prev.bucksbus_mode) as BucksBusMode,
+                bucksbus_payment_asset_id: stableAssets.find((asset) => asset.id === metadata.default_bucksbus_asset_id)?.id
+                    || prev.bucksbus_payment_asset_id
+                    || stableAssets[0]?.id
+                    || DEFAULT_BUCKSBUS_ASSET_ID,
+                bucksbus_fiat_provider: metadata.default_bucksbus_fiat_provider
+                    || prev.bucksbus_fiat_provider
+                    || orderedProviders[0]?.id
+                    || getDefaultFiatProviderByCountry(fiatProviders, formData.country || "US"),
+            }))
+        })()
+        return () => {
+            cancelled = true
+        }
+    }, [formData.country])
 
     const handleInputChange = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
         const { name, value } = e.target
@@ -87,7 +146,32 @@ export default function SurprisePackagePage() {
     }
 
     const handleSelectChange = (name: string, value: string) => {
-        setFormData((prev) => ({ ...prev, [name]: value }))
+        setFormData((prev) => {
+            if (name === "provider") {
+                return { ...prev, provider: value as PaymentProvider }
+            }
+            if (name === "bucksbus_mode") {
+                const nextMode = value as BucksBusMode
+                const stableAssets = getStablecoinAssets(bucksBusAssets)
+                return {
+                    ...prev,
+                    bucksbus_mode: nextMode,
+                    bucksbus_payment_asset_id: stableAssets.find((asset) => asset.id === prev.bucksbus_payment_asset_id)?.id
+                        || stableAssets[0]?.id
+                        || prev.bucksbus_payment_asset_id,
+                }
+            }
+            if (name === "country") {
+                const orderedProviders = orderFiatProvidersByCountry(bucksBusFiatProviders, value)
+                return {
+                    ...prev,
+                    country: value,
+                    bucksbus_fiat_provider: orderedProviders.find((provider) => provider.id === prev.bucksbus_fiat_provider)?.id
+                        || getDefaultFiatProviderByCountry(bucksBusFiatProviders, value),
+                }
+            }
+            return { ...prev, [name]: value }
+        })
     }
 
     const handleSubmit = async (e: React.FormEvent) => {
@@ -129,23 +213,29 @@ export default function SurprisePackagePage() {
             toast.error("Phone number must be exactly 10 digits")
             return
         }
-        // Validate card details
-        if (!formData.cardNumber || !formData.cardExpiryMonth || !formData.cardExpiryYear || !formData.cardCvv) {
-            toast.error("Please fill in all card details")
-            return
-        }
-
-        // Validate card number length
-        const cardDigits = formData.cardNumber.replace(/\D/g, "")
-        if (cardDigits.length < 13 || cardDigits.length > 19) {
-            toast.error("Please enter a valid card number")
-            return
-        }
-
-        // Validate CVV length
-        if (formData.cardCvv.length < 3 || formData.cardCvv.length > 4) {
-            toast.error("Please enter a valid CVV")
-            return
+        if (formData.provider === "pay_agency") {
+            if (!formData.cardNumber || !formData.cardExpiryMonth || !formData.cardExpiryYear || !formData.cardCvv) {
+                toast.error("Please fill in all card details")
+                return
+            }
+            const cardDigits = formData.cardNumber.replace(/\D/g, "")
+            if (cardDigits.length < 13 || cardDigits.length > 19) {
+                toast.error("Please enter a valid card number")
+                return
+            }
+            if (formData.cardCvv.length < 3 || formData.cardCvv.length > 4) {
+                toast.error("Please enter a valid CVV")
+                return
+            }
+        } else {
+            if (!formData.bucksbus_payment_asset_id) {
+                toast.error("Please select a settlement asset")
+                return
+            }
+            if (formData.bucksbus_mode === "fiat" && !formData.bucksbus_fiat_provider) {
+                toast.error("Please select a fiat provider")
+                return
+            }
         }
         // Parse and validate amount - ensure it's a valid number in dollars
         const cleanedAmount = formData.amount ? formData.amount.toString().replace(/[^0-9.]/g, "") : "0"
@@ -164,78 +254,75 @@ export default function SurprisePackagePage() {
         setLoading(true)
 
         try {
-            // Send total amount (base + 15% platform fee) in dollars
-            const response = await fetch('https://payagency-backend-prod-8ca7d568328f.herokuapp.com/payagency/live/hosted/card', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                    'x-api-key': '8kqRJLnxvHIw0Sbk25B198Ov81WCmO_daRa0N0SuFncMurvCYgRBGCtaT11pXAwt'
-                },
-                body: JSON.stringify({
-                    first_name: formData.firstName,
-                    last_name: formData.lastName,
-                    email: formData.email,
-                    phone_number: formData.phone || "",
-                    amount: Math.floor(totalAmount), // Send lowest integer (truncate decimals)
-                    currency: "USD",
-                    address: formData.address,
-                    country: formData.country,
-                    city: formData.city,
-                    state: formData.state,
-                    zip: formData.zip,
-                    ip_address: "3.209.172.72", // Hardcoded per user request
-                    redirect_url: window.location.origin + '/payment-success',
-                    webhook_url: "https://payagency-backend-prod-8ca7d568328f.herokuapp.com/payagency/webhook",
-                    order_id: `ORD-${Date.now()}`
-                })
-            });
-
-            if (!response.ok) {
-                const errorData = await response.json().catch(() => ({ message: "Server error occurred" }))
-                toast.error("Payment Failed", {
-                    description: errorData.message || `Server error: ${response.status} ${response.statusText}`
-                });
-                setLoading(false);
-                return;
+            const orderId = `SURPRISE-${Date.now()}`
+            const payload: Record<string, unknown> = {
+                provider: formData.provider,
+                first_name: formData.firstName,
+                last_name: formData.lastName,
+                email: formData.email,
+                phone_number: formData.phone ? `+1${formData.phone}` : "",
+                amount: Math.floor(totalAmount),
+                currency: "USD",
+                address: formData.address,
+                country: formData.country,
+                city: formData.city,
+                state: formData.state,
+                zip: formData.zip,
+                redirect_url: `${window.location.origin}/payment-success`,
+                order_id: orderId,
             }
 
-            const result = await response.json();
+            if (formData.provider === "pay_agency") {
+                payload.card_number = formData.cardNumber.replace(/\s+/g, "")
+                payload.card_expiry_month = formData.cardExpiryMonth.padStart(2, "0")
+                payload.card_expiry_year = formData.cardExpiryYear
+                payload.card_cvv = formData.cardCvv
+            } else {
+                payload.bucksbus_mode = formData.bucksbus_mode
+                payload.bucksbus_payment_asset_id = formData.bucksbus_payment_asset_id
+                if (formData.bucksbus_mode === "fiat") {
+                    payload.bucksbus_fiat_provider = formData.bucksbus_fiat_provider
+                    payload.bucksbus_fiat_asset_id = formData.bucksbus_fiat_asset_id
+                }
+            }
 
-            // Handle the new response format from Heroku backend
-            const responseData = result.response || result;
-            const redirectUrl = responseData.redirect_url || result.redirect_url || result.payment_url;
-            const status = responseData.status || result.status;
-            const message = responseData.message || result.message;
-            const detailData = responseData.data || result.data;
+            const result: any = await createPaymentRequest(payload)
+            const redirectUrl = result.redirect_url || result.payment_url
+            const status = result.status
+            const message = result.message
+            const detailData = result.data || {}
 
             if (status === "REDIRECT" && redirectUrl) {
                 toast.success("Redirecting to complete payment...")
-                window.location.href = redirectUrl;
-            } else if (status === "SUCCESS" || result.success || responseData.success) {
-                toast.success(message || "Transaction processed successfully!");
+                window.location.href = String(redirectUrl)
+                return
+            }
 
-                // Construct query parameters for the success page
+            if (status === "SUCCESS" || result.success) {
+                toast.success(message || "Transaction processed successfully!")
                 const params = new URLSearchParams({
-                    transaction_id: detailData?.transaction_id || responseData?.transaction_id || result.transaction_id || "",
+                    transaction_id: detailData?.transaction_id || result.transaction_id || "",
                     status: "SUCCESS",
                     message: message || "Transaction processed successfully!",
-                    amount: (detailData?.amount || result.amount || totalAmount).toString(),
-                    currency: detailData?.currency || result.currency || "USD",
-                    order_id: detailData?.order_id || result.order_id || `ORD-${Date.now()}`
-                });
-
-                router.push(`/payment-success?${params.toString()}`);
-            } else {
-                toast.error("Process Failed", {
-                    description: result.message || "An unexpected response was received."
-                });
-                setLoading(false);
+                    amount: String(detailData?.amount || totalAmount),
+                    currency: String(detailData?.currency || "USD"),
+                    order_id: String(detailData?.order_id || orderId),
+                })
+                router.push(`/payment-success?${params.toString()}`)
+                return
             }
+
+            toast.error("Process Failed", {
+                description: result.message || "An unexpected response was received."
+            })
+            setLoading(false)
         } catch (error: any) {
             console.error('Payment error:', error);
 
             let errorMessage = "Payment request failed. Please try again."
-            if (error.message) {
+            if (error?.payload?.message) {
+                errorMessage = error.payload.message
+            } else if (error.message) {
                 errorMessage = error.message
             } else if (error instanceof TypeError && error.message.includes('fetch')) {
                 errorMessage = "Network error. Please check your connection and try again."
@@ -499,7 +586,27 @@ export default function SurprisePackagePage() {
                                             className="h-12 rounded-xl bg-background border-border/50 focus:border-accent"
                                         />
                                     </div>
-                                    <div className="grid grid-cols-3 gap-4 md:col-span-2">
+                                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4 md:col-span-2">
+                                        <div className="space-y-2">
+                                            <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1">Country</label>
+                                            <Select onValueChange={(val) => handleSelectChange("country", val)} value={formData.country}>
+                                                <SelectTrigger className="h-12 w-full rounded-xl bg-background border border-border/50 px-4 text-sm focus:border-accent focus:ring-2 focus:ring-accent/20 transition-all">
+                                                    <SelectValue placeholder="Country" />
+                                                </SelectTrigger>
+                                                <SelectContent>
+                                                    <SelectItem value="US">United States</SelectItem>
+                                                    <SelectItem value="GB">United Kingdom</SelectItem>
+                                                    <SelectItem value="DE">Germany</SelectItem>
+                                                    <SelectItem value="FR">France</SelectItem>
+                                                    <SelectItem value="NL">Netherlands</SelectItem>
+                                                    <SelectItem value="IT">Italy</SelectItem>
+                                                    <SelectItem value="ES">Spain</SelectItem>
+                                                    <SelectItem value="CA">Canada</SelectItem>
+                                                    <SelectItem value="AU">Australia</SelectItem>
+                                                    <SelectItem value="SG">Singapore</SelectItem>
+                                                </SelectContent>
+                                            </Select>
+                                        </div>
                                         <div className="space-y-2">
                                             <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1">City</label>
                                             <Input
@@ -594,64 +701,138 @@ export default function SurprisePackagePage() {
 
                                 <div className="space-y-6">
                                     <div className="space-y-2">
-                                        <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 flex items-center gap-2">
-                                            Card Number
-                                            <span className="text-red-500">*</span>
-                                        </label>
-                                        <Input
-                                            name="cardNumber"
-                                            placeholder="4012888888881881"
-                                            value={formData.cardNumber}
-                                            onChange={handleInputChange}
-                                            maxLength={19}
-                                            className="h-12 rounded-xl bg-background border-border/50 focus:border-accent"
-                                        />
+                                        <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1">Payment Provider</label>
+                                        <Select onValueChange={(val) => handleSelectChange("provider", val)} value={formData.provider}>
+                                            <SelectTrigger className="h-12 w-full rounded-xl bg-background border border-border/50 px-4 text-sm">
+                                                <SelectValue placeholder="Select provider" />
+                                            </SelectTrigger>
+                                            <SelectContent>
+                                                {availableProviders.includes("pay_agency") && (
+                                                    <SelectItem value="pay_agency">Card Checkout (PayAgency)</SelectItem>
+                                                )}
+                                                {availableProviders.includes("bucksbus") && (
+                                                    <SelectItem value="bucksbus">BucksBus Checkout</SelectItem>
+                                                )}
+                                            </SelectContent>
+                                        </Select>
                                     </div>
 
-                                    <div className="grid grid-cols-3 gap-4">
-                                        <div className="space-y-2">
-                                            <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 flex items-center gap-2">
-                                                Exp Month
-                                                <span className="text-red-500">*</span>
-                                            </label>
-                                            <Input
-                                                name="cardExpiryMonth"
-                                                placeholder="01"
-                                                value={formData.cardExpiryMonth}
-                                                onChange={handleInputChange}
-                                                maxLength={2}
-                                                className="h-12 rounded-xl bg-background border-border/50 focus:border-accent"
-                                            />
-                                        </div>
-                                        <div className="space-y-2">
-                                            <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 flex items-center gap-2">
-                                                Exp Year
-                                                <span className="text-red-500">*</span>
-                                            </label>
-                                            <Input
-                                                name="cardExpiryYear"
-                                                placeholder="2030"
-                                                value={formData.cardExpiryYear}
-                                                onChange={handleInputChange}
-                                                maxLength={4}
-                                                className="h-12 rounded-xl bg-background border-border/50 focus:border-accent"
-                                            />
-                                        </div>
-                                        <div className="space-y-2">
-                                            <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 flex items-center gap-2">
-                                                CVV
-                                                <span className="text-red-500">*</span>
-                                            </label>
-                                            <Input
-                                                name="cardCvv"
-                                                placeholder="029"
-                                                value={formData.cardCvv}
-                                                onChange={handleInputChange}
-                                                maxLength={4}
-                                                className="h-12 rounded-xl bg-background border-border/50 focus:border-accent"
-                                            />
-                                        </div>
-                                    </div>
+                                    {formData.provider === "bucksbus" && (
+                                        <>
+                                            <div className="space-y-2">
+                                                <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1">BucksBus Flow</label>
+                                                <Select onValueChange={(val) => handleSelectChange("bucksbus_mode", val)} value={formData.bucksbus_mode}>
+                                                    <SelectTrigger className="h-12 w-full rounded-xl bg-background border border-border/50 px-4 text-sm">
+                                                        <SelectValue placeholder="Select flow" />
+                                                    </SelectTrigger>
+                                                    <SelectContent>
+                                                        {bucksBusModes.includes("fiat") && <SelectItem value="fiat">Fiat On-Ramp</SelectItem>}
+                                                        {bucksBusModes.includes("crypto") && <SelectItem value="crypto">Crypto</SelectItem>}
+                                                    </SelectContent>
+                                                </Select>
+                                            </div>
+
+                                            <div className="space-y-2">
+                                                <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1">
+                                                    Stablecoin Settlement Asset
+                                                </label>
+                                                <Select onValueChange={(val) => handleSelectChange("bucksbus_payment_asset_id", val)} value={formData.bucksbus_payment_asset_id}>
+                                                    <SelectTrigger className="h-12 w-full rounded-xl bg-background border border-border/50 px-4 text-sm">
+                                                        <SelectValue placeholder="Select settlement asset" />
+                                                    </SelectTrigger>
+                                                    <SelectContent>
+                                                        {bucksBusAssets.map((asset) => (
+                                                            <SelectItem key={asset.id} value={asset.id}>
+                                                                {asset.label}
+                                                            </SelectItem>
+                                                        ))}
+                                                    </SelectContent>
+                                                </Select>
+                                            </div>
+
+                                            {formData.bucksbus_mode === "fiat" && (
+                                                <div className="space-y-2">
+                                                    <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1">Fiat Provider</label>
+                                                    <Select onValueChange={(val) => handleSelectChange("bucksbus_fiat_provider", val)} value={formData.bucksbus_fiat_provider}>
+                                                        <SelectTrigger className="h-12 w-full rounded-xl bg-background border border-border/50 px-4 text-sm">
+                                                            <SelectValue placeholder="Select fiat provider" />
+                                                        </SelectTrigger>
+                                                        <SelectContent>
+                                                            {orderFiatProvidersByCountry(bucksBusFiatProviders, formData.country).map((provider) => (
+                                                                <SelectItem key={provider.id} value={provider.id}>
+                                                                    {provider.label}
+                                                                </SelectItem>
+                                                            ))}
+                                                        </SelectContent>
+                                                    </Select>
+                                                </div>
+                                            )}
+                                        </>
+                                    )}
+
+                                    {formData.provider === "pay_agency" && (
+                                        <>
+                                            <div className="space-y-2">
+                                                <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 flex items-center gap-2">
+                                                    Card Number
+                                                    <span className="text-red-500">*</span>
+                                                </label>
+                                                <Input
+                                                    name="cardNumber"
+                                                    placeholder="4012888888881881"
+                                                    value={formData.cardNumber}
+                                                    onChange={handleInputChange}
+                                                    maxLength={19}
+                                                    className="h-12 rounded-xl bg-background border-border/50 focus:border-accent"
+                                                />
+                                            </div>
+
+                                            <div className="grid grid-cols-3 gap-4">
+                                                <div className="space-y-2">
+                                                    <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 flex items-center gap-2">
+                                                        Exp Month
+                                                        <span className="text-red-500">*</span>
+                                                    </label>
+                                                    <Input
+                                                        name="cardExpiryMonth"
+                                                        placeholder="01"
+                                                        value={formData.cardExpiryMonth}
+                                                        onChange={handleInputChange}
+                                                        maxLength={2}
+                                                        className="h-12 rounded-xl bg-background border-border/50 focus:border-accent"
+                                                    />
+                                                </div>
+                                                <div className="space-y-2">
+                                                    <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 flex items-center gap-2">
+                                                        Exp Year
+                                                        <span className="text-red-500">*</span>
+                                                    </label>
+                                                    <Input
+                                                        name="cardExpiryYear"
+                                                        placeholder="2030"
+                                                        value={formData.cardExpiryYear}
+                                                        onChange={handleInputChange}
+                                                        maxLength={4}
+                                                        className="h-12 rounded-xl bg-background border-border/50 focus:border-accent"
+                                                    />
+                                                </div>
+                                                <div className="space-y-2">
+                                                    <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 flex items-center gap-2">
+                                                        CVV
+                                                        <span className="text-red-500">*</span>
+                                                    </label>
+                                                    <Input
+                                                        name="cardCvv"
+                                                        placeholder="029"
+                                                        value={formData.cardCvv}
+                                                        onChange={handleInputChange}
+                                                        maxLength={4}
+                                                        className="h-12 rounded-xl bg-background border-border/50 focus:border-accent"
+                                                    />
+                                                </div>
+                                            </div>
+                                        </>
+                                    )}
                                     <p className="text-[10px] text-muted-foreground flex items-center gap-2">
                                         <ShieldCheck className="h-3 w-3 text-emerald-500" />
                                         Secure 256-bit encrypted transaction

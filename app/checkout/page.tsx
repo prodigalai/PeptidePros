@@ -8,6 +8,7 @@ import { Footer } from "@/components/footer"
 import { Button } from "@/components/ui/button"
 import { Input } from "@/components/ui/input"
 import { useCart } from "@/lib/cart"
+import { createPaymentRequest, fetchPaymentProviderMetadata } from "@/lib/payment-client"
 import { toast } from "sonner"
 import {
   ShieldCheck,
@@ -26,6 +27,19 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select"
+import {
+  DEFAULT_BUCKSBUS_ASSET_ID,
+  DEFAULT_BUCKSBUS_FIAT_PROVIDERS,
+  DEFAULT_BUCKSBUS_MODE,
+  DEFAULT_BUCKSBUS_MODES,
+  type BucksBusAssetOption,
+  type BucksBusFiatProviderOption,
+  type BucksBusMode,
+  type PaymentProvider,
+  getDefaultFiatProviderByCountry,
+  getStablecoinAssets,
+  orderFiatProvidersByCountry,
+} from "@/lib/payment-gateway"
 
 type CheckoutStep = "details" | "payment" | "review"
 
@@ -34,30 +48,20 @@ export default function CheckoutPage() {
   const { items, clearCart } = useCart()
   const [step, setStep] = useState<CheckoutStep>("details")
   const [loading, setLoading] = useState(false)
-  const [clientIP, setClientIP] = useState<string>("")
-
-  // Get client IP on component mount
-  useEffect(() => {
-    // Option 1: Get IP from ipify.org
-    fetch('https://api.ipify.org?format=json')
-      .then(res => res.json())
-      .then(data => setClientIP(data.ip))
-      .catch(() => {
-        // Fallback: Try ipapi.co
-        fetch('https://ipapi.co/ip/')
-          .then(res => res.text())
-          .then(ip => setClientIP(ip.trim()))
-          .catch(() => {
-            // Second fallback: Try another service
-            fetch('https://api.ipify.org?format=text')
-              .then(res => res.text())
-              .then(ip => setClientIP(ip.trim()))
-              .catch(() => setClientIP(""))
-          })
-      })
-  }, [])
+  const [availableProviders, setAvailableProviders] = useState<PaymentProvider[]>(["pay_agency"])
+  const [bucksBusModes, setBucksBusModes] = useState<BucksBusMode[]>(DEFAULT_BUCKSBUS_MODES)
+  const [bucksBusAssets, setBucksBusAssets] = useState<BucksBusAssetOption[]>(getStablecoinAssets([
+    { id: "USDT.ERC20", symbol: "USDT", network: "Ethereum", label: "Tether (USDT.ERC20)" },
+    { id: "USDC.ERC20", symbol: "USDC", network: "Ethereum", label: "USD Coin (USDC.ERC20)" },
+  ]))
+  const [bucksBusFiatProviders, setBucksBusFiatProviders] = useState<BucksBusFiatProviderOption[]>(DEFAULT_BUCKSBUS_FIAT_PROVIDERS)
 
   const [formData, setFormData] = useState({
+    provider: "pay_agency" as PaymentProvider,
+    bucksbus_mode: DEFAULT_BUCKSBUS_MODE as BucksBusMode,
+    bucksbus_payment_asset_id: DEFAULT_BUCKSBUS_ASSET_ID,
+    bucksbus_fiat_provider: "banxa",
+    bucksbus_fiat_asset_id: "USD",
     email: "",
     firstName: "",
     lastName: "",
@@ -72,6 +76,41 @@ export default function CheckoutPage() {
     cvc: "",
   })
 
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      const metadata = await fetchPaymentProviderMetadata(formData.country || "US")
+      if (cancelled) return
+      setAvailableProviders(metadata.available_providers || ["pay_agency"])
+      setBucksBusModes((metadata.bucksbus_modes?.length ? metadata.bucksbus_modes : DEFAULT_BUCKSBUS_MODES) as BucksBusMode[])
+      const stableAssets = getStablecoinAssets(metadata.bucksbus_assets || [])
+      setBucksBusAssets(stableAssets)
+      const fiatProviders = metadata.bucksbus_fiat_providers?.length
+        ? metadata.bucksbus_fiat_providers
+        : DEFAULT_BUCKSBUS_FIAT_PROVIDERS
+      setBucksBusFiatProviders(fiatProviders)
+      const orderedProviders = orderFiatProvidersByCountry(fiatProviders, formData.country || "US")
+      setFormData((prev) => ({
+        ...prev,
+        provider: (metadata.default_provider && metadata.available_providers?.includes(metadata.default_provider)
+          ? metadata.default_provider
+          : prev.provider) as PaymentProvider,
+        bucksbus_mode: (metadata.default_bucksbus_mode || prev.bucksbus_mode) as BucksBusMode,
+        bucksbus_payment_asset_id: stableAssets.find((asset) => asset.id === metadata.default_bucksbus_asset_id)?.id
+          || prev.bucksbus_payment_asset_id
+          || stableAssets[0]?.id
+          || DEFAULT_BUCKSBUS_ASSET_ID,
+        bucksbus_fiat_provider: metadata.default_bucksbus_fiat_provider
+          || prev.bucksbus_fiat_provider
+          || orderedProviders[0]?.id
+          || getDefaultFiatProviderByCountry(fiatProviders, formData.country || "US"),
+      }))
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [formData.country])
+
   const subtotal = items.reduce((sum, item) => sum + item.product.price * item.quantity, 0)
   const shipping = subtotal > 150 ? 0 : 9.99
   const tax = subtotal * 0.08
@@ -80,6 +119,17 @@ export default function CheckoutPage() {
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement>) => {
     const { name, value } = e.target
+
+    if (name === "country") {
+      const orderedProviders = orderFiatProvidersByCountry(bucksBusFiatProviders, value)
+      setFormData((prev) => ({
+        ...prev,
+        country: value,
+        bucksbus_fiat_provider: orderedProviders.find((provider) => provider.id === prev.bucksbus_fiat_provider)?.id
+          || getDefaultFiatProviderByCountry(bucksBusFiatProviders, value),
+      }))
+      return
+    }
 
     // Handle phone number - only allow 10 digits (no country code)
     if (name === "phone") {
@@ -99,7 +149,23 @@ export default function CheckoutPage() {
   }
 
   const handleSelectChange = (name: string, value: string) => {
-    setFormData((prev) => ({ ...prev, [name]: value }))
+    setFormData((prev) => {
+      if (name === "provider") {
+        return { ...prev, provider: value as PaymentProvider }
+      }
+      if (name === "bucksbus_mode") {
+        const nextMode = value as BucksBusMode
+        const stableAssets = getStablecoinAssets(bucksBusAssets)
+        return {
+          ...prev,
+          bucksbus_mode: nextMode,
+          bucksbus_payment_asset_id: stableAssets.find((asset) => asset.id === prev.bucksbus_payment_asset_id)?.id
+            || stableAssets[0]?.id
+            || prev.bucksbus_payment_asset_id,
+        }
+      }
+      return { ...prev, [name]: value }
+    })
   }
 
   const handleNext = () => {
@@ -144,23 +210,34 @@ export default function CheckoutPage() {
 
       setStep("payment")
     } else if (step === "payment") {
-      if (!formData.cardNumber || !formData.expiry) {
-        toast.error("Please provide valid payment details")
-        return
-      }
+      if (formData.provider === "pay_agency") {
+        if (!formData.cardNumber || !formData.expiry) {
+          toast.error("Please provide valid card details")
+          return
+        }
 
-      // Validate card number (remove spaces and check length)
-      const cardDigits = formData.cardNumber.replace(/\D/g, "")
-      if (cardDigits.length < 13 || cardDigits.length > 19) {
-        toast.error("Please enter a valid card number")
-        return
-      }
+        // Validate card number (remove spaces and check length)
+        const cardDigits = formData.cardNumber.replace(/\D/g, "")
+        if (cardDigits.length < 13 || cardDigits.length > 19) {
+          toast.error("Please enter a valid card number")
+          return
+        }
 
-      // Validate expiry date format (MM/YY)
-      const expiryRegex = /^(0[1-9]|1[0-2])\/\d{2}$/
-      if (!expiryRegex.test(formData.expiry)) {
-        toast.error("Please enter expiry date in MM/YY format")
-        return
+        // Validate expiry date format (MM/YY)
+        const expiryRegex = /^(0[1-9]|1[0-2])\/\d{2}$/
+        if (!expiryRegex.test(formData.expiry)) {
+          toast.error("Please enter expiry date in MM/YY format")
+          return
+        }
+      } else {
+        if (!formData.bucksbus_payment_asset_id) {
+          toast.error("Please select a settlement asset")
+          return
+        }
+        if (formData.bucksbus_mode === "fiat" && !formData.bucksbus_fiat_provider) {
+          toast.error("Please select a fiat provider")
+          return
+        }
       }
 
       setStep("review")
@@ -207,54 +284,55 @@ export default function CheckoutPage() {
 
     try {
       // Ensure total is a valid number - send as-is in dollars
-      const totalValue = typeof total === 'number' && !isNaN(total) ? total : 0
+      const totalValue = typeof total === "number" && !Number.isNaN(total) ? total : 0
+      const orderId = `ORD-${Date.now()}`
 
-      const response = await fetch('https://payagency-backend-prod-8ca7d568328f.herokuapp.com/payagency/live/hosted/card', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-api-key': '8kqRJLnxvHIw0Sbk25B198Ov81WCmO_daRa0N0SuFncMurvCYgRBGCtaT11pXAwt'
-        },
-        body: JSON.stringify({
-          first_name: formData.firstName,
-          last_name: formData.lastName,
-          email: formData.email,
-          phone_number: formData.phone ? `+1${formData.phone}` : "",
-          amount: Math.floor(totalValue), // Send lowest integer (truncate decimals)
-          currency: "USD",
-          address: formData.address,
-          country: formData.country,
-          city: formData.city,
-          state: formData.state,
-          zip: formData.zip,
-          ip_address: "3.209.172.72",
-          redirect_url: window.location.origin + '/payment-success',
-          webhook_url: "https://payagency-backend-prod-8ca7d568328f.herokuapp.com/payagency/webhook",
-          order_id: `ORD-${Date.now()}`
-        })
-      });
-
-      if (!response.ok) {
-        const errorData = await response.json().catch(() => ({ message: "Server error occurred" }))
-        toast.error("Payment Failed", {
-          description: errorData.message || `Server error: ${response.status} ${response.statusText}`
-        });
-        setLoading(false);
-        return;
+      const payload: Record<string, unknown> = {
+        provider: formData.provider,
+        first_name: formData.firstName,
+        last_name: formData.lastName,
+        email: formData.email,
+        phone_number: formData.phone ? `+1${formData.phone}` : "",
+        amount: Math.floor(totalValue),
+        currency: "USD",
+        address: formData.address,
+        country: formData.country,
+        city: formData.city,
+        state: formData.state,
+        zip: formData.zip,
+        redirect_url: `${window.location.origin}/payment-success`,
+        order_id: orderId,
       }
 
-      const result = await response.json();
+      if (formData.provider === "pay_agency") {
+        const [expMonthRaw, expYearShort] = formData.expiry.split("/")
+        const expMonth = (expMonthRaw || "").padStart(2, "0")
+        const expYear = expYearShort?.length === 2 ? `20${expYearShort}` : expYearShort
+        payload.card_number = formData.cardNumber.replace(/\s+/g, "")
+        payload.card_expiry_month = expMonth
+        payload.card_expiry_year = expYear
+        payload.card_cvv = formData.cvc
+      } else {
+        payload.bucksbus_mode = formData.bucksbus_mode
+        payload.bucksbus_payment_asset_id = formData.bucksbus_payment_asset_id
+        if (formData.bucksbus_mode === "fiat") {
+          payload.bucksbus_fiat_provider = formData.bucksbus_fiat_provider
+          payload.bucksbus_fiat_asset_id = formData.bucksbus_fiat_asset_id
+        }
+      }
+
+      const result = await createPaymentRequest(payload)
 
       // Handle the new response format from Heroku backend
-      const responseData = result.response || result;
-      const redirectUrl = responseData.redirect_url || result.redirect_url || result.payment_url;
-      const status = responseData.status || result.status;
-      const message = responseData.message || result.message;
-      const detailData = responseData.data || result.data;
+      const responseData: any = (result as any).response || result;
+      const redirectUrl = responseData.redirect_url || (result as any).redirect_url || (result as any).payment_url;
+      const status = responseData.status || (result as any).status;
+      const message = responseData.message || (result as any).message;
+      const detailData: any = responseData.data || (result as any).data;
 
       if (status === "REDIRECT" && redirectUrl) {
         toast.success("Redirecting to complete payment...")
-        window.location.href = redirectUrl;
+        window.location.href = String(redirectUrl);
       } else if (status === "SUCCESS" || result.success || responseData.success) {
         toast.success(message || "Transaction processed successfully!");
         clearCart();
@@ -266,7 +344,7 @@ export default function CheckoutPage() {
           message: message || "Transaction processed successfully!",
           amount: (detailData?.amount || result.amount || totalValue).toString(),
           currency: detailData?.currency || result.currency || "USD",
-          order_id: detailData?.order_id || result.order_id || `ORD-${Date.now()}`
+          order_id: detailData?.order_id || result.order_id || orderId
         });
 
         router.push(`/payment-success?${params.toString()}`);
@@ -274,13 +352,16 @@ export default function CheckoutPage() {
         // Handle backend validation errors
         let errorDescription = result.message || "Payment initialization failed. Please try again."
 
-        if (result.empty_fields && result.empty_fields.length > 0) {
-          const fields = result.empty_fields.map((field: string) => field.charAt(0).toUpperCase() + field.slice(1).toLowerCase()).join(", ")
+        const emptyFields = Array.isArray((result as any).empty_fields) ? (result as any).empty_fields as string[] : []
+        const missingFields = Array.isArray((result as any).missing_fields) ? (result as any).missing_fields as string[] : []
+
+        if (emptyFields.length > 0) {
+          const fields = emptyFields.map((field: string) => field.charAt(0).toUpperCase() + field.slice(1).toLowerCase()).join(", ")
           errorDescription = `Please fill in: ${fields}`
         }
 
-        if (result.missing_fields && result.missing_fields.length > 0) {
-          const fields = result.missing_fields.map((field: string) => field.charAt(0).toUpperCase() + field.slice(1).toLowerCase()).join(", ")
+        if (missingFields.length > 0) {
+          const fields = missingFields.map((field: string) => field.charAt(0).toUpperCase() + field.slice(1).toLowerCase()).join(", ")
           errorDescription = errorDescription + (errorDescription.includes("Please") ? ` and ${fields}` : `Missing: ${fields}`)
         }
 
@@ -293,7 +374,9 @@ export default function CheckoutPage() {
       console.error('Checkout error:', error);
 
       let errorMessage = "Payment gateway communication failure."
-      if (error.message) {
+      if (error?.payload?.message) {
+        errorMessage = error.payload.message
+      } else if (error.message) {
         errorMessage = error.message
       } else if (error instanceof TypeError && error.message.includes('fetch')) {
         errorMessage = "Network error. Please check your connection and try again."
@@ -538,19 +621,99 @@ export default function CheckoutPage() {
 
                     <div className="space-y-4">
                       <div>
-                        <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 mb-2 block">Card Number</label>
-                        <Input name="cardNumber" value={formData.cardNumber} onChange={handleChange} placeholder="4242 4242 4242 4242" className="h-12 rounded-xl bg-background border-border/50" />
+                        <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 mb-2 block">
+                          Payment Provider
+                        </label>
+                        <Select onValueChange={(val) => handleSelectChange("provider", val)} value={formData.provider}>
+                          <SelectTrigger className="h-12 w-full rounded-xl bg-background border border-border/50 px-4 text-sm">
+                            <SelectValue placeholder="Select provider" />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {availableProviders.includes("pay_agency") && (
+                              <SelectItem value="pay_agency">Card Checkout (PayAgency)</SelectItem>
+                            )}
+                            {availableProviders.includes("bucksbus") && (
+                              <SelectItem value="bucksbus">BucksBus Checkout</SelectItem>
+                            )}
+                          </SelectContent>
+                        </Select>
                       </div>
-                      <div className="grid grid-cols-2 gap-4">
-                        <div>
-                          <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 mb-2 block">Expiry Date</label>
-                          <Input name="expiry" value={formData.expiry} onChange={handleChange} placeholder="MM/YY" className="h-12 rounded-xl bg-background border-border/50" />
-                        </div>
-                        <div>
-                          <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 mb-2 block">CVC CODE</label>
-                          <Input name="cvc" value={formData.cvc} onChange={handleChange} placeholder="XXX" className="h-12 rounded-xl bg-background border-border/50" />
-                        </div>
-                      </div>
+
+                      {formData.provider === "bucksbus" && (
+                        <>
+                          <div>
+                            <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 mb-2 block">
+                              BucksBus Flow
+                            </label>
+                            <Select onValueChange={(val) => handleSelectChange("bucksbus_mode", val)} value={formData.bucksbus_mode}>
+                              <SelectTrigger className="h-12 w-full rounded-xl bg-background border border-border/50 px-4 text-sm">
+                                <SelectValue placeholder="Select BucksBus flow" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {bucksBusModes.includes("fiat") && <SelectItem value="fiat">Fiat On-Ramp</SelectItem>}
+                                {bucksBusModes.includes("crypto") && <SelectItem value="crypto">Crypto</SelectItem>}
+                              </SelectContent>
+                            </Select>
+                          </div>
+
+                          <div>
+                            <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 mb-2 block">
+                              Stablecoin Settlement Asset
+                            </label>
+                            <Select onValueChange={(val) => handleSelectChange("bucksbus_payment_asset_id", val)} value={formData.bucksbus_payment_asset_id}>
+                              <SelectTrigger className="h-12 w-full rounded-xl bg-background border border-border/50 px-4 text-sm">
+                                <SelectValue placeholder="Select stablecoin asset" />
+                              </SelectTrigger>
+                              <SelectContent>
+                                {bucksBusAssets.map((asset) => (
+                                  <SelectItem key={asset.id} value={asset.id}>
+                                    {asset.label}
+                                  </SelectItem>
+                                ))}
+                              </SelectContent>
+                            </Select>
+                          </div>
+
+                          {formData.bucksbus_mode === "fiat" && (
+                            <div>
+                              <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 mb-2 block">
+                                Fiat Provider
+                              </label>
+                              <Select onValueChange={(val) => handleSelectChange("bucksbus_fiat_provider", val)} value={formData.bucksbus_fiat_provider}>
+                                <SelectTrigger className="h-12 w-full rounded-xl bg-background border border-border/50 px-4 text-sm">
+                                  <SelectValue placeholder="Select fiat provider" />
+                                </SelectTrigger>
+                                <SelectContent>
+                                  {orderFiatProvidersByCountry(bucksBusFiatProviders, formData.country).map((provider) => (
+                                    <SelectItem key={provider.id} value={provider.id}>
+                                      {provider.label}
+                                    </SelectItem>
+                                  ))}
+                                </SelectContent>
+                              </Select>
+                            </div>
+                          )}
+                        </>
+                      )}
+
+                      {formData.provider === "pay_agency" && (
+                        <>
+                          <div>
+                            <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 mb-2 block">Card Number</label>
+                            <Input name="cardNumber" value={formData.cardNumber} onChange={handleChange} placeholder="4242 4242 4242 4242" className="h-12 rounded-xl bg-background border-border/50" />
+                          </div>
+                          <div className="grid grid-cols-2 gap-4">
+                            <div>
+                              <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 mb-2 block">Expiry Date</label>
+                              <Input name="expiry" value={formData.expiry} onChange={handleChange} placeholder="MM/YY" className="h-12 rounded-xl bg-background border-border/50" />
+                            </div>
+                            <div>
+                              <label className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest ml-1 mb-2 block">CVC CODE</label>
+                              <Input name="cvc" value={formData.cvc} onChange={handleChange} placeholder="XXX" className="h-12 rounded-xl bg-background border-border/50" />
+                            </div>
+                          </div>
+                        </>
+                      )}
                     </div>
                     <p className="text-[10px] text-muted-foreground text-center">
                       All transactions are processed using high-security 256-bit AES encryption protocols.
@@ -579,10 +742,22 @@ export default function CheckoutPage() {
                       </div>
                       <div className="space-y-2">
                         <p className="text-[10px] font-bold text-muted-foreground uppercase tracking-widest">Payment Protocol</p>
-                        <div className="flex items-center gap-2">
-                          <CreditCard className="h-4 w-4 text-accent" />
-                          <p className="text-sm font-medium">VISA ending in {formData.cardNumber.slice(-4) || "4242"}</p>
-                        </div>
+                        {formData.provider === "pay_agency" ? (
+                          <div className="flex items-center gap-2">
+                            <CreditCard className="h-4 w-4 text-accent" />
+                            <p className="text-sm font-medium">VISA ending in {formData.cardNumber.slice(-4) || "4242"}</p>
+                          </div>
+                        ) : (
+                          <div className="space-y-1 text-sm">
+                            <p className="font-medium">
+                              BucksBus {formData.bucksbus_mode === "fiat" ? "Fiat On-Ramp" : "Crypto"}
+                            </p>
+                            <p className="text-muted-foreground">
+                              Settlement: {formData.bucksbus_payment_asset_id}
+                              {formData.bucksbus_mode === "fiat" ? ` via ${formData.bucksbus_fiat_provider}` : ""}
+                            </p>
+                          </div>
+                        )}
                       </div>
                     </div>
                   </div>

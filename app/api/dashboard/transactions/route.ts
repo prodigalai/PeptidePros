@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 
-const BACKEND_URL = 'https://payagency-backend-prod-8ca7d568328f.herokuapp.com ';
+const BACKEND_URL = (process.env.PAYMENT_BACKEND_URL || process.env.NEXT_PUBLIC_PAYMENT_BACKEND_URL || 'http://localhost:5000').replace(/\/+$/, '');
 
 export async function GET(request: Request) {
     try {

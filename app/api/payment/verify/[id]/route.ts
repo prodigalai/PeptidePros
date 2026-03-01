@@ -1,5 +1,4 @@
 import { NextResponse } from 'next/server';
-import { payAgencyService } from '@/lib/pay-agency-service';
 
 export async function GET(
     req: Request,
@@ -7,18 +6,23 @@ export async function GET(
 ) {
     try {
         const transactionId = params.id;
+        const backendBaseUrl = (process.env.PAYMENT_BACKEND_URL || process.env.NEXT_PUBLIC_PAYMENT_BACKEND_URL || 'http://localhost:5000').replace(/\/+$/, '');
+        const { searchParams } = new URL(req.url);
+        const provider = searchParams.get('provider');
+        const verifyUrl = provider
+            ? `${backendBaseUrl}/api/payment/verify/${transactionId}?provider=${encodeURIComponent(provider)}`
+            : `${backendBaseUrl}/api/payment/verify/${transactionId}`;
 
-        // Call the PayAgency service to verify
-        const result = await payAgencyService.getTransactionStatus(transactionId);
+        const response = await fetch(verifyUrl, { method: 'GET' });
 
-        if (result.success) {
-            return NextResponse.json(result.data);
-        } else {
-            return NextResponse.json({
-                success: false,
-                message: result.message
-            }, { status: 400 });
+        let payload: any = { success: false, message: 'Verification gateway unavailable' };
+        try {
+            payload = await response.json();
+        } catch {
+            // ignore response parsing failures
         }
+
+        return NextResponse.json(payload, { status: response.status });
     } catch (error: any) {
         console.error('API Verification Error:', error);
         return NextResponse.json({
